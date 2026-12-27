@@ -120,16 +120,16 @@ def get_walkin_bill(name: str, db: Session = Depends(get_db)):
     if not clean_name:
         raise HTTPException(status_code=400, detail="Walk-in name is required")
 
-    due_sales = (
+    all_sales = (
         db.query(Sale)
         .filter(
             Sale.customer_id.is_(None),
             func.lower(Sale.customer_name) == func.lower(clean_name),
-            Sale.due_amount > 0,
         )
         .order_by(Sale.date.desc())
         .all()
     )
+    due_sales = [s for s in all_sales if s.due_amount > 0]
 
     total_due = sum(s.due_amount for s in due_sales)
 
@@ -143,15 +143,16 @@ def get_walkin_bill(name: str, db: Session = Depends(get_db)):
     )
     jar_due = jt.current_due_jars if jt else 0
 
-    last_payment = (
+    payments = (
         db.query(PaymentHistory)
         .filter(
             PaymentHistory.customer_id.is_(None),
             func.lower(PaymentHistory.customer_name) == func.lower(clean_name),
         )
         .order_by(PaymentHistory.date.desc())
-        .first()
+        .all()
     )
+    last_payment = payments[0] if payments else None
 
     return {
         "name": clean_name,
@@ -166,6 +167,22 @@ def get_walkin_bill(name: str, db: Session = Depends(get_db)):
                 "due_amount": s.due_amount,
             }
             for s in due_sales
+        ],
+        # Full history, for the monthly bill
+        "sales": [
+            {
+                "id": s.id,
+                "date": s.date,
+                "total_jars": s.total_jars,
+                "total_cost": s.total_cost,
+                "amount_paid": s.amount_paid,
+                "due_amount": s.due_amount,
+            }
+            for s in all_sales
+        ],
+        "payments": [
+            {"id": p.id, "date": p.date, "amount_paid": p.amount_paid}
+            for p in payments
         ],
         "last_payment": {
             "amount_paid": last_payment.amount_paid,
