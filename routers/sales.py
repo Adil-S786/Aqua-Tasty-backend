@@ -223,7 +223,8 @@ def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
                 payment = PaymentHistory(
                     customer_id=customer_id,
                     customer_name=customer_name,
-                    amount_paid=new_payment
+                    amount_paid=new_payment,
+                    date=sale.date,  # Backdated sales keep their payment on the sale date
                 )
                 db.add(payment)
                 db.flush()  # Get the payment ID
@@ -247,7 +248,8 @@ def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
         payment = PaymentHistory(
             customer_id=None,
             customer_name=customer_name,
-            amount_paid=payload.amount_paid
+            amount_paid=payload.amount_paid,
+            date=sale.date,  # Backdated sales keep their payment on the sale date
         )
         db.add(payment)
         db.flush()  # Get the payment ID
