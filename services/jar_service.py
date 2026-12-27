@@ -23,6 +23,7 @@ def recalc_jartracking(db: Session, customer_id=None, customer_name=None):
 
     if jt:
         jt.our_jars_given = total_given
+        jt.our_jars_returned = total_given - total_remaining  # create_sale relies on this
         jt.current_due_jars = total_remaining
         db.add(jt)
     else:

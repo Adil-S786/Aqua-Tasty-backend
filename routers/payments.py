@@ -7,7 +7,7 @@ from datetime import datetime, timezone, timedelta
 
 from dependencies import get_db
 from models import PaymentHistory, Customer, Sale
-from routers.sales import apply_payment_fifo  # ⭐ Import shared function
+from routers.sales import apply_payment_fifo, delete_sale_with_payment  # ⭐ Import shared function
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
 
@@ -227,24 +227,13 @@ def delete_payment(
     
     # Handle "delete_sale_also" action
     if action == "delete_sale_also" and linked_sale:
-        from services import recalc_jartracking
-        
-        sale_customer_id = linked_sale.customer_id
-        sale_customer_name = linked_sale.customer_name
-        
-        # Delete the sale first
-        db.delete(linked_sale)
-        # Then delete the payment
-        db.delete(payment)
-        db.commit()
-        
-        # Recalculate jar tracking
-        recalc_jartracking(db, sale_customer_id, sale_customer_name)
+        deleted_sale_id = linked_sale.id
+        delete_sale_with_payment(linked_sale, db)
         
         return {
             "message": "Payment and linked sale deleted successfully",
             "deleted_payment_amount": amount_to_revert,
-            "deleted_sale_id": linked_sale.id if linked_sale else None
+            "deleted_sale_id": deleted_sale_id
         }
     
     # For "payment_only" action, clear FK and proceed with LIFO

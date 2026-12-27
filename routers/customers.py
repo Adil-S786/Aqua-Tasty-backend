@@ -7,6 +7,8 @@ from datetime import datetime, timezone, timedelta
 from dependencies import get_db
 from schemas import CustomerCreate, CustomerUpdate, ConvertWalkIn
 from models import Customer, Sale, JarTracking, Reminder, PaymentHistory
+from routers.sales import apply_payment_fifo
+from services.linked_accounts import get_linked_group, ledger_gap
 from services.activity_service import update_customer_activity_status, update_all_customers_activity_status, mark_customer_inactive
 
 router = APIRouter(prefix="/customers", tags=["Customers"])
@@ -123,6 +125,51 @@ def update_customer(customer_id: int, payload: CustomerUpdate, db: Session = Dep
     db.commit()
     db.refresh(customer)
     return {"message": "Customer updated successfully", "customer": customer}
+
+
+# Must stay above DELETE /{customer_id}, or that route captures "walkin"
+@router.delete("/walkin")
+def delete_walkin(name: str, db: Session = Depends(get_db)):
+    """Permanently delete a walk-in's sales, payments, jar records and reminders.
+
+    Walk-ins exist only as a name on records without a customer_id. Profiled
+    customers with the same name are not touched.
+    """
+    clean_name = name.strip().lower()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Walk-in name is required")
+
+    def owned_by_walkin(model, name_column):
+        return db.query(model).filter(
+            model.customer_id.is_(None),
+            func.lower(func.trim(name_column)) == clean_name,
+        )
+
+    sales = owned_by_walkin(Sale, Sale.customer_name)
+    total_due = sales.with_entities(func.sum(Sale.due_amount)).scalar() or 0.0
+    if total_due > 0:
+        raise HTTPException(status_code=400, detail="Cannot delete walk-in with pending dues.")
+
+    # Sales first: they point to payments. One commit, so it is all or nothing.
+    deleted = {
+        "reminders": owned_by_walkin(Reminder, Reminder.custom_name).delete(synchronize_session=False),
+        "jar_records": owned_by_walkin(JarTracking, JarTracking.customer_name).delete(synchronize_session=False),
+        "sales": sales.delete(synchronize_session=False),
+    }
+    # Converting a walk-in moves their sales but not their payments, so a
+    # payment under this name can still belong to a profiled customer's sale.
+    still_used = db.query(Sale.payment_id).filter(Sale.payment_id.isnot(None))
+    deleted["payments"] = (
+        owned_by_walkin(PaymentHistory, PaymentHistory.customer_name)
+        .filter(PaymentHistory.id.notin_(still_used))
+        .delete(synchronize_session=False)
+    )
+    if not any(deleted.values()):
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Walk-in not found")
+
+    db.commit()
+    return {"message": "Walk-in deleted successfully", "deleted": deleted}
 
 
 @router.delete("/{customer_id}")
@@ -316,6 +363,13 @@ def link_customer_account(customer_id: int, parent_id: int, db: Session = Depend
     if customer.parent_customer_id is not None:
         raise HTTPException(status_code=400, detail="Customer is already linked to another account")
     
+    # Groups are one level deep: dues and payments don't follow a child's own children
+    if db.query(Customer.id).filter(Customer.parent_customer_id == customer_id).first():
+        raise HTTPException(
+            status_code=400,
+            detail=f"{customer.name} already has linked accounts. Open {customer.name} and link {parent.name} there instead.",
+        )
+    
     print(f"🔗 LINKING ACCOUNTS: Customer {customer_id} ({customer.name}) → Parent {parent_id} ({parent.name})")
     
     # ⭐ NEW: Check if either account has advance payment
@@ -328,62 +382,25 @@ def link_customer_account(customer_id: int, parent_id: int, db: Session = Depend
     # Link the accounts first
     customer.parent_customer_id = parent_id
     db.add(customer)
-    db.commit()
+    db.flush()
     
     # ⭐ NEW: If there's any advance, use it to settle dues across both accounts
     settlement_message = None
     if total_advance > 0:
         print(f"   Found ₹{total_advance} in advance payments, settling dues...")
         
-        # Get all dues from both accounts (FIFO)
-        all_dues = (
-            db.query(Sale)
-            .filter(Sale.customer_id.in_([customer_id, parent_id]), Sale.due_amount > 0)
-            .order_by(Sale.date.asc(), Sale.id.asc())
-            .all()
-        )
-        
-        print(f"   Found {len(all_dues)} sales with dues:")
-        for s in all_dues:
-            print(f"     - Sale {s.id}: customer_id={s.customer_id}, date={s.date}, due=₹{s.due_amount}")
-        
-        # Apply advance using FIFO
-        remaining_advance = total_advance
-        settled_count = 0
-        
-        for due_sale in all_dues:
-            if remaining_advance <= 0:
-                break
-            
-            if remaining_advance >= due_sale.due_amount:
-                remaining_advance -= due_sale.due_amount
-                due_sale.amount_paid += due_sale.due_amount
-                due_sale.due_amount = 0
-                settled_count += 1
-                print(f"     ✅ Fully settled sale {due_sale.id}, remaining=₹{remaining_advance}")
-            else:
-                due_sale.amount_paid += remaining_advance
-                due_sale.due_amount -= remaining_advance
-                settled_count += 1
-                print(f"     ⚠️ Partially settled sale {due_sale.id}, new due=₹{due_sale.due_amount}")
-                remaining_advance = 0
-            
-            db.add(due_sale)
-        
-        # Clear advance from child account and store final advance in parent
+        # The parent holds the advance, and it settles dues across the whole group
         customer.advance_payment = 0
-        parent.advance_payment = remaining_advance
-        
-        db.add(customer)
-        db.add(parent)
-        db.commit()
-        
-        print(f"   Settlement complete: {settled_count} sales settled, ₹{remaining_advance} remaining advance")
+        parent.advance_payment = total_advance
+        db.flush()
+        remaining_advance, _, settled_count = apply_payment_fifo(parent_id, 0, db, include_advance=True)
         
         if settled_count > 0:
             settlement_message = f"Used ₹{total_advance - remaining_advance:.2f} advance to settle {settled_count} sale(s). Remaining advance: ₹{remaining_advance:.2f}"
         else:
             settlement_message = f"No dues to settle. ₹{remaining_advance:.2f} stored as advance in parent account."
+    
+    db.commit()
     
     response = {
         "message": f"Successfully linked {customer.name} to {parent.name}",
@@ -402,6 +419,9 @@ def link_customer_account(customer_id: int, parent_id: int, db: Session = Depend
 def unlink_customer_account(customer_id: int, db: Session = Depends(get_db)):
     """
     Unlink a customer account from its parent.
+    
+    Advance this account paid in is moved back to it. Refused while either side's
+    payments have settled the other's sales: neither bill would add up alone.
     """
     customer = db.query(Customer).filter(Customer.id == customer_id).first()
     if not customer:
@@ -411,6 +431,30 @@ def unlink_customer_account(customer_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Customer is not linked to any account")
     
     parent_id = customer.parent_customer_id
+    parent, account_ids = get_linked_group(db, customer)
+    own_advance = customer.advance_payment or 0
+    others = [i for i in account_ids if i != customer_id]
+    others_advance = (
+        db.query(func.coalesce(func.sum(Customer.advance_payment), 0.0)).filter(Customer.id.in_(others)).scalar()
+    )
+    own_gap = ledger_gap(db, [customer_id], own_advance)
+    others_gap = ledger_gap(db, others, others_advance)
+
+    # Opposite gaps mean money crossed over. A gap on one side only is an old
+    # mismatch in that account's records, which unlinking doesn't make worse.
+    crossed = min(abs(own_gap), abs(others_gap)) if own_gap * others_gap < 0 else 0
+    advance_moved = min(crossed, parent.advance_payment or 0) if own_gap < 0 else 0
+    if crossed - advance_moved >= 1:
+        payer, receiver = (customer.name, "the linked account") if own_gap < 0 else ("the linked account", customer.name)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot unlink: ₹{crossed - advance_moved:.2f} paid by {payer} was used for {receiver}'s dues, "
+            "so their separate bills would be wrong.",
+        )
+
+    if advance_moved > 0:
+        parent.advance_payment -= advance_moved
+        customer.advance_payment = own_advance + advance_moved
     customer.parent_customer_id = None
     db.commit()
     db.refresh(customer)
@@ -418,7 +462,8 @@ def unlink_customer_account(customer_id: int, db: Session = Depends(get_db)):
     return {
         "message": f"Successfully unlinked {customer.name}",
         "customer_id": customer_id,
-        "previous_parent_id": parent_id
+        "previous_parent_id": parent_id,
+        "advance_moved": advance_moved
     }
 
 

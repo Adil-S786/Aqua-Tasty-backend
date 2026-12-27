@@ -10,6 +10,7 @@ from schemas import SaleCreate
 from models import Customer, Sale, JarTracking, PaymentHistory, Reminder
 from utils import normalize_name
 from services import recalc_jartracking
+from services.linked_accounts import get_linked_group
 from services.activity_service import update_customer_activity_status
 
 router = APIRouter(prefix="/sales", tags=["Sales"])
@@ -45,8 +46,8 @@ def apply_payment_fifo(
         if parent:
             advance_customer = parent
     
-    existing_advance = advance_customer.advance_payment or 0 if include_advance else 0
-    total_available = existing_advance + amount
+    previous_advance = advance_customer.advance_payment or 0
+    total_available = amount + (previous_advance if include_advance else 0)
     
     # Determine all linked account IDs
     account_ids = [customer_id]
@@ -96,6 +97,8 @@ def apply_payment_fifo(
     
     # Calculate final advance
     final_advance = max(0, remaining_payment)
+    if not include_advance:
+        final_advance += previous_advance  # Not used above, so keep it
     
     # Update advance in the appropriate account (parent if linked, self if standalone)
     advance_customer.advance_payment = final_advance
@@ -106,12 +109,10 @@ def apply_payment_fifo(
     
     # Generate advance payment message
     advance_message = None
-    if existing_advance > 0 and final_advance < existing_advance:
-        advance_message = f"₹{existing_advance - final_advance:.2f} advance used. Remaining: ₹{final_advance:.2f}"
-    elif final_advance > existing_advance:
-        advance_message = f"₹{final_advance - existing_advance:.2f} added to advance. Total advance: ₹{final_advance:.2f}"
-    elif final_advance > 0 and existing_advance == 0:
-        advance_message = f"₹{final_advance:.2f} recorded as advance payment"
+    if final_advance < previous_advance:
+        advance_message = f"₹{previous_advance - final_advance:.2f} advance used. Remaining: ₹{final_advance:.2f}"
+    elif final_advance > previous_advance:
+        advance_message = f"₹{final_advance - previous_advance:.2f} added to advance. Total advance: ₹{final_advance:.2f}"
     
     return final_advance, advance_message, settled_count
 
@@ -532,6 +533,69 @@ def get_total_due(
     return {"total_due": float(total_due), "account_ids": account_ids if customer_id else []}
 
 
+def delete_sale_with_payment(sale: Sale, db: Session):
+    """
+    Delete a sale and the payment taken with it, keeping everything else balanced.
+    
+    The payment may have settled other sales, and other money may have settled this
+    one, so only the difference is reversed or put back. A sale settled some other way
+    (Pay Due, advance, a linked account) has no payment of its own: which payment
+    covered it is unknown, so none is deleted and the money goes to dues, then advance.
+    """
+    customer_id, customer_name = sale.customer_id, sale.customer_name
+    sale_paid = sale.amount_paid or 0
+    payment = db.get(PaymentHistory, sale.payment_id) if sale.payment_id else None
+    payment_amount = payment.amount_paid if payment else 0
+
+    db.delete(sale)
+    db.flush()  # The sale points to the payment, so it has to go first
+    if payment:
+        db.query(Sale).filter(Sale.payment_id == payment.id).update({Sale.payment_id: None})
+        db.delete(payment)
+        db.flush()
+
+    message = "Sale and its payment deleted."
+    if not payment:
+        message = "Sale deleted. It had no payment of its own, so none was deleted."
+
+    customer = db.query(Customer).filter(Customer.id == customer_id).first() if customer_id else None
+    to_reverse = payment_amount - sale_paid
+    if customer and to_reverse > 0:
+        # Part of the payment went elsewhere: take it from advance, then newest sales
+        holder, account_ids = get_linked_group(db, customer)
+        from_advance = min(holder.advance_payment or 0, to_reverse)
+        holder.advance_payment = (holder.advance_payment or 0) - from_advance
+        to_reverse -= from_advance
+
+        paid_sales = (
+            db.query(Sale)
+            .filter(Sale.customer_id.in_(account_ids), Sale.amount_paid > 0)
+            .order_by(Sale.date.desc(), Sale.id.desc())
+            .all()
+        )
+        for paid_sale in paid_sales:
+            if to_reverse <= 0:
+                break
+            reopened = min(paid_sale.amount_paid, to_reverse)
+            paid_sale.amount_paid -= reopened
+            paid_sale.due_amount += reopened
+            to_reverse -= reopened
+    elif customer and to_reverse < 0:
+        # Other money had also paid for this sale: use it for other dues, then advance
+        apply_payment_fifo(customer_id=customer.id, amount=-to_reverse, db=db, include_advance=False)
+        message += f" ₹{-to_reverse:.2f} from other payments was moved to dues or advance."
+
+    db.commit()
+    recalc_jartracking(db, customer_id, customer_name)
+
+    return {
+        "message": message,
+        "action_taken": "delete_payment",
+        "payment_deleted": payment is not None,
+        "payment_amount_deleted": payment_amount,
+    }
+
+
 @router.delete("/{sale_id}")
 def delete_sale(
     sale_id: int, 
@@ -544,7 +608,7 @@ def delete_sale(
     Actions:
     - "advance": Restore amount_paid to advance (default)
     - "settle_dues": Use amount_paid to settle other dues via FIFO
-    - "delete_payment": Also delete the corresponding payment record (no money restored)
+    - "delete_payment": Also delete the payment taken with this sale, see delete_sale_with_payment
     """
     sale = db.query(Sale).filter(Sale.id == sale_id).first()
     if not sale:
@@ -553,6 +617,9 @@ def delete_sale(
     customer_id = sale.customer_id
     customer_name = sale.customer_name
     amount_paid = sale.amount_paid or 0
+    
+    if action == "delete_payment":
+        return delete_sale_with_payment(sale, db)
     
     response = {"message": "Sale deleted successfully.", "action_taken": action}
     
@@ -628,74 +695,6 @@ def delete_sale(
                 
                 response["dues_settled"] = settled_count
                 response["amount_to_advance"] = remaining
-                
-            elif action == "delete_payment":
-                # Find the payment record using the linked payment_id
-                payment = None
-                if sale.payment_id:
-                    payment = db.query(PaymentHistory).filter(PaymentHistory.id == sale.payment_id).first()
-                
-                # Fallback: find most recent payment for this customer if no direct link
-                if not payment:
-                    payment = (
-                        db.query(PaymentHistory)
-                        .filter(PaymentHistory.customer_id == customer_id)
-                        .order_by(PaymentHistory.date.desc())
-                        .first()
-                    )
-                
-                if payment:
-                    payment_amount = payment.amount_paid
-                    db.delete(payment)
-                    response["payment_deleted"] = True
-                    response["payment_amount_deleted"] = payment_amount
-                    
-                    # LIFO: Re-open dues starting from newest sales
-                    # First, reduce advance from parent account
-                    current_advance = advance_customer.advance_payment or 0
-                    remaining_to_reopen = payment_amount
-                    
-                    # Include the current sale's amount_paid in what needs to be reopened
-                    # (since this sale is being deleted, its payment portion needs to be accounted for)
-                    current_sale_paid = sale.amount_paid or 0
-                    
-                    if current_advance > 0:
-                        advance_reduction = min(current_advance, remaining_to_reopen)
-                        advance_customer.advance_payment = current_advance - advance_reduction
-                        remaining_to_reopen -= advance_reduction
-                        db.add(advance_customer)
-                    
-                    # Subtract the current sale's paid amount from remaining (it's being deleted anyway)
-                    remaining_to_reopen -= current_sale_paid
-                    
-                    # Then re-open dues in LIFO order (newest first) across all linked accounts
-                    if remaining_to_reopen > 0:
-                        paid_sales = (
-                            db.query(Sale)
-                            .filter(
-                                Sale.customer_id.in_(account_ids),
-                                Sale.amount_paid > 0,
-                                Sale.id != sale_id
-                            )
-                            .order_by(Sale.date.desc(), Sale.id.desc())
-                            .all()
-                        )
-                        
-                        reopened_count = 0
-                        for paid_sale in paid_sales:
-                            if remaining_to_reopen <= 0:
-                                break
-                            
-                            can_reopen = min(paid_sale.amount_paid, remaining_to_reopen)
-                            paid_sale.amount_paid -= can_reopen
-                            paid_sale.due_amount += can_reopen
-                            remaining_to_reopen -= can_reopen
-                            reopened_count += 1
-                            db.add(paid_sale)
-                        
-                        response["dues_reopened"] = reopened_count
-                else:
-                    response["payment_deleted"] = False
 
     db.delete(sale)
     db.commit()
