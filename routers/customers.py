@@ -127,6 +127,17 @@ def update_customer(customer_id: int, payload: CustomerUpdate, db: Session = Dep
 
 @router.delete("/{customer_id}")
 def delete_customer(customer_id: int, db: Session = Depends(get_db)):
+    """Permanently delete a customer with all their sales, payments, jar records and reminders."""
+    customer = db.query(Customer).filter(Customer.id == customer_id).first()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    # Linked accounts share payments and advance, so deleting one would leave
+    # the others with a history that no longer adds up.
+    has_children = db.query(Customer.id).filter(Customer.parent_customer_id == customer_id).first()
+    if customer.parent_customer_id or has_children:
+        raise HTTPException(status_code=400, detail="This account is linked. Unlink it before deleting.")
+
     total_due = (
         db.query(func.sum(Sale.due_amount))
         .filter(Sale.customer_id == customer_id)
@@ -135,9 +146,20 @@ def delete_customer(customer_id: int, db: Session = Depends(get_db)):
     if total_due > 0:
         raise HTTPException(status_code=400, detail="Cannot delete customer with pending dues.")
 
-    db.query(Customer).filter(Customer.id == customer_id).delete()
+    # Children first: sales also point to payments. One commit, so it is all or nothing.
+    deleted = {}
+    for label, model in (
+        ("reminders", Reminder),
+        ("jar_records", JarTracking),
+        ("sales", Sale),
+        ("payments", PaymentHistory),
+    ):
+        deleted[label] = (
+            db.query(model).filter(model.customer_id == customer_id).delete(synchronize_session=False)
+        )
+    db.query(Customer).filter(Customer.id == customer_id).delete(synchronize_session=False)
     db.commit()
-    return {"message": "Customer deleted successfully"}
+    return {"message": "Customer deleted successfully", "deleted": deleted}
 
 
 @router.post("/convert-walkin")
