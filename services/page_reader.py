@@ -14,7 +14,7 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
 # Free models in the order to try them, with seconds to wait for each. Google's free tier is often busy or
 # slow, so the next one is tried. Together they stay under the host's 100-second limit.
-MODELS = [("gemini-3.8-flash", 40), ("gemini-helium", 35), ("gemini-3.5-flash-lite", 20)]
+MODELS = [("gemini-3.5-flash-lite", 40), ("gemini-3.8-flash", 30), ("gemini-helium", 25)]
 
 PROMPT = """This is a photo of one handwritten page from the daily sales notebook of a drinking-water plant in India.
 Copy the page into the JSON fields. Never guess: when something is hard to read, give your best reading and mark it unsure.
