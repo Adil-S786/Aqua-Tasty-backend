@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.orm import Session
 from sqlalchemy import case, func
 from typing import Optional, Tuple
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 from dependencies import get_db
 from schemas import SaleCreate
@@ -117,6 +117,24 @@ def apply_payment_fifo(
     return final_advance, advance_message, settled_count
 
 
+def bring_back_archived(db: Session, customer: Optional[Customer], customer_name: str):
+    """Buying again brings an archived customer back to the list. A due settled
+    when they were archived stays settled, so forget it."""
+    if customer:
+        was_archived = customer.active is False
+        customer.active = True
+        old_sales = [Sale.customer_id == customer.id]
+    else:
+        was_archived = (
+            db.query(ArchivedWalkin).filter(ArchivedWalkin.name == customer_name.lower()).delete() > 0
+        )
+        old_sales = [Sale.customer_id.is_(None), func.lower(func.trim(Sale.customer_name)) == customer_name.lower()]
+    if was_archived:
+        db.query(SettledDue).filter(
+            SettledDue.sale_id.in_(db.query(Sale.id).filter(*old_sales))
+        ).delete(synchronize_session=False)
+
+
 @router.post("")
 def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
     if payload.customer_own_jars > payload.total_jars:
@@ -171,21 +189,7 @@ def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
             if cost_per_jar is None:
                 raise HTTPException(status_code=400, detail="cost_per_jar required for walk-in sale")
 
-    # Buying again brings an archived customer back to the list. A due settled
-    # when they were archived stays settled, so forget it.
-    if customer:
-        was_archived = customer.active is False
-        customer.active = True
-        old_sales = [Sale.customer_id == customer.id]
-    else:
-        was_archived = (
-            db.query(ArchivedWalkin).filter(ArchivedWalkin.name == customer_name.lower()).delete() > 0
-        )
-        old_sales = [Sale.customer_id.is_(None), func.lower(func.trim(Sale.customer_name)) == customer_name.lower()]
-    if was_archived:
-        db.query(SettledDue).filter(
-            SettledDue.sale_id.in_(db.query(Sale.id).filter(*old_sales))
-        ).delete(synchronize_session=False)
+    bring_back_archived(db, customer, customer_name)
 
     our_jars = payload.total_jars - payload.customer_own_jars
     total_cost = payload.total_jars * cost_per_jar
@@ -350,6 +354,7 @@ def list_sales(
             Sale.total_jars,
             Sale.customer_own_jars,
             Sale.our_jars,
+            Sale.cost_per_jar,
             Sale.total_cost,
             Sale.amount_paid,
             Sale.due_amount,
@@ -372,6 +377,7 @@ def list_sales(
             "total_jars": r.total_jars,
             "customer_own_jars": r.customer_own_jars,
             "our_jars": r.our_jars,
+            "cost_per_jar": r.cost_per_jar,
             "total_cost": r.total_cost,
             "amount_paid": r.amount_paid,
             "due_amount": r.due_amount,
@@ -755,104 +761,187 @@ def delete_sale(
     return response
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def ist_date(value: datetime) -> date:
+    """IST date of a stored datetime. A naive one is UTC."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(IST).date()
+
+
+def find_own_payment(sale: Sale, applied: float, db: Session) -> Optional[PaymentHistory]:
+    """The payment taken with a sale.
+
+    Older sales have no payment_id. For those, use a payment by the same customer, on
+    the same day and for the same amount, that no other sale is linked to.
+    """
+    if sale.payment_id:
+        return db.get(PaymentHistory, sale.payment_id)
+    if applied <= 0 or not sale.date:
+        return None
+
+    if sale.customer_id:
+        owner = [PaymentHistory.customer_id == sale.customer_id]
+    else:
+        owner = [PaymentHistory.customer_id.is_(None), PaymentHistory.customer_name == sale.customer_name]
+    linked = db.query(Sale.id).filter(Sale.payment_id == PaymentHistory.id).exists()
+    candidates = (
+        db.query(PaymentHistory)
+        .filter(*owner, ~linked, func.abs(PaymentHistory.amount_paid - applied) < 0.01)
+        .order_by(PaymentHistory.id)
+        .all()
+    )
+    return next((p for p in candidates if p.date and ist_date(p.date) == ist_date(sale.date)), None)
+
+
 @router.put("/{sale_id}")
 def update_sale(sale_id: int, payload: SaleCreate, db: Session = Depends(get_db)):
-    """Update sale by deleting old and creating new with updated values."""
-    old = db.query(Sale).filter(Sale.id == sale_id).first()
-    if not old:
+    """
+    Correct a sale in place, changing its payment, dues and jars to match.
+
+    amount_paid is the money on this sale. Raising or lowering it changes the payment
+    taken with the sale by the same amount, so sales minus payments still equals the due.
+    Everything is checked before anything is saved.
+    """
+    sale = db.query(Sale).filter(Sale.id == sale_id).first()
+    if not sale:
         raise HTTPException(status_code=404, detail="Sale not found")
+    if payload.customer_own_jars > payload.total_jars:
+        raise HTTPException(status_code=400, detail="Customer's own jars cannot exceed total jars")
+    if db.get(SettledDue, sale.id):
+        raise HTTPException(
+            status_code=400,
+            detail="This sale's due was settled when the customer was archived. Restore the customer to edit it.",
+        )
 
-    old_customer_id = old.customer_id
-    old_customer_name = old.customer_name
+    old_id, old_name = sale.customer_id, sale.customer_name
 
-    db.delete(old)
-    db.commit()
-
-    customer_id = None
-    customer_name = None
-    cost_per_jar = payload.cost_per_jar
-
+    # ---- Who the sale belongs to ----
     if payload.is_profiled:
         if not payload.customer_id:
             raise HTTPException(status_code=400, detail="Please select a profiled customer")
-
-        cust = db.query(Customer).filter(Customer.id == payload.customer_id).first()
-        if not cust:
+        customer = db.get(Customer, payload.customer_id)
+        if not customer:
             raise HTTPException(status_code=404, detail="Customer not found")
-
-        customer_id = cust.id
-        customer_name = cust.name
-
-        if cost_per_jar is None:
-            if cust.fixed_price_per_jar is not None:
-                cost_per_jar = cust.fixed_price_per_jar
-            else:
-                raise HTTPException(status_code=400, detail="cost_per_jar required for this customer")
+        new_name = customer.name
+        moved = customer.id != old_id
     else:
-        input_name = normalize_name(payload.customer_name or "Walk-in")
-        matching_customer = db.query(Customer).filter(func.lower(Customer.name) == func.lower(input_name)).first()
-        if matching_customer:
-            customer_id = matching_customer.id
-            customer_name = matching_customer.name
-            payload.is_profiled = True
-            if cost_per_jar is None:
-                cost_per_jar = matching_customer.fixed_price_per_jar
-        else:
-            customer_name = input_name
-            if cost_per_jar is None:
-                raise HTTPException(status_code=400, detail="cost_per_jar required for walk-in update")
+        customer = None
+        new_name = normalize_name(payload.customer_name or "Walk-in")
+        moved = old_id is not None or new_name != normalize_name(old_name)
+        if moved:
+            customer = db.query(Customer).filter(func.lower(Customer.name) == func.lower(new_name)).first()
+            if customer:
+                new_name = customer.name
+                moved = customer.id != old_id
 
-    our_jars = payload.total_jars - payload.customer_own_jars
-    total_cost = payload.total_jars * cost_per_jar
-    due_amount = max(0.0, total_cost - payload.amount_paid)
+    # ---- New price and total ----
+    price = sale.cost_per_jar if payload.cost_per_jar is None else payload.cost_per_jar
+    if price < 0:
+        raise HTTPException(status_code=400, detail="Price cannot be negative")
+    if payload.total_jars == sale.total_jars and abs(price - sale.cost_per_jar) < 0.001:
+        total_cost = sale.total_cost  # Can be less than jars x price after a settled due
+    else:
+        total_cost = round(payload.total_jars * price, 2)
 
-    new_sale = Sale(
-        customer_id=customer_id,
-        customer_name=customer_name,
-        total_jars=payload.total_jars,
-        customer_own_jars=payload.customer_own_jars,
-        our_jars=our_jars,
-        cost_per_jar=cost_per_jar,
-        total_cost=total_cost,
-        amount_paid=payload.amount_paid,
-        due_amount=due_amount,
-        date=payload.sale_date or None,
-    )
-    db.add(new_sale)
+    # ---- Money ----
+    # amount_paid can be more than the total on sales edited by older versions, so
+    # what was really applied to the sale comes from its due.
+    applied = round(sale.total_cost - sale.due_amount, 2)
+    unchanged = abs(payload.amount_paid - sale.amount_paid) < 0.01
+    change = 0 if unchanged else round(payload.amount_paid - applied, 2)
+    on_sale = round(applied + change, 2)
+    extra = max(0, round(on_sale - total_cost, 2))
+
+    payment = find_own_payment(sale, applied, db)
+    own_amount = payment.amount_paid if payment else 0
+
+    if moved and abs(own_amount - applied) >= 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail="This sale shares its payment with other sales, so it can't be moved to another customer. "
+            "Delete it and enter it again for the right customer.",
+        )
+    if change < 0 and own_amount + change < -0.01:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only ₹{own_amount:.2f} was paid with this sale. The rest came from another payment or "
+            "advance, so correct that payment on the Payments page instead.",
+        )
+    if extra > 0 and not customer:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Amount paid is ₹{extra:.2f} more than the total of ₹{total_cost:.2f}. "
+            "A walk-in can't keep advance, so correct the amount paid too.",
+        )
+
+    new_date = None
+    if payload.sale_date:
+        try:
+            new_date = datetime.fromisoformat(payload.sale_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid sale date")
+        if new_date.tzinfo is None:
+            new_date = new_date.replace(tzinfo=timezone.utc)
+        if sale.date and ist_date(new_date) == ist_date(sale.date):
+            new_date = None
+
+    # ---- Save ----
+    if moved:
+        bring_back_archived(db, customer, new_name)
+        sale.customer_id = customer.id if customer else None
+        sale.customer_name = new_name
+        if payment:
+            payment.customer_id, payment.customer_name = sale.customer_id, new_name
+
+    if new_date:
+        if payment and payment.date and sale.date and ist_date(payment.date) == ist_date(sale.date):
+            payment.date = new_date
+        sale.date = new_date
+
+    returned = max(0, sale.total_jars - (sale.customer_own_jars or 0) - sale.our_jars)
+    sale.total_jars = payload.total_jars
+    sale.customer_own_jars = payload.customer_own_jars
+    sale.our_jars = max(0, payload.total_jars - payload.customer_own_jars - returned)
+
+    sale.cost_per_jar = price
+    sale.total_cost = total_cost
+    sale.amount_paid = min(on_sale, total_cost)
+    sale.due_amount = round(total_cost - sale.amount_paid, 2)
+
+    if payment and own_amount + change < 0.01:
+        sale.payment_id = None
+        db.flush()  # The sale points to the payment, so unlink it first
+        db.delete(payment)
+    elif payment:
+        payment.amount_paid = round(own_amount + change, 2)
+        sale.payment_id = payment.id
+    elif change > 0:
+        payment = PaymentHistory(
+            customer_id=sale.customer_id,
+            customer_name=sale.customer_name,
+            amount_paid=change,
+            date=sale.date,
+        )
+        db.add(payment)
+        db.flush()
+        sale.payment_id = payment.id
+    db.flush()
+
+    # Extra money, and any advance, goes to dues first and the rest stays as advance
+    advance_message = None
+    if customer:
+        _, advance_message, _ = apply_payment_fifo(customer_id=customer.id, amount=extra, db=db)
     db.commit()
-    db.refresh(new_sale)
 
-    def recalc_jars(cid=None, cname=None):
-        if cid:
-            sales = db.query(Sale).filter(Sale.customer_id == cid).all()
-        else:
-            sales = db.query(Sale).filter(Sale.customer_name == cname).all()
+    recalc_jartracking(db, sale.customer_id, sale.customer_name)
+    if moved:
+        recalc_jartracking(db, old_id, old_name)
 
-        total_given = sum((s.total_jars - s.customer_own_jars) for s in sales)
-        total_remaining = sum(s.our_jars for s in sales)
-
-        if cid:
-            jt = db.query(JarTracking).filter(JarTracking.customer_id == cid).first()
-        else:
-            jt = db.query(JarTracking).filter(JarTracking.customer_name == cname).first()
-
-        if jt:
-            jt.our_jars_given = total_given
-            jt.current_due_jars = total_remaining
-        else:
-            jt = JarTracking(
-                customer_id=cid,
-                customer_name=cname,
-                our_jars_given=total_given,
-                our_jars_returned=0,
-                current_due_jars=total_remaining,
-            )
-        db.add(jt)
-        db.commit()
-
-    recalc_jars(customer_id, customer_name)
-
-    if (old_customer_id != customer_id) or (old_customer_name != customer_name):
-        recalc_jars(old_customer_id, old_customer_name)
-
-    return {"message": "Sale updated successfully", "sale": new_sale}
+    db.refresh(sale)
+    response = {"message": "Sale updated successfully", "sale": sale}
+    if advance_message:
+        response["advance_payment_message"] = advance_message
+    return response
