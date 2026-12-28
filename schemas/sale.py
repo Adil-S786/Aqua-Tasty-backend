@@ -12,3 +12,4 @@ class SaleCreate(BaseModel):
     cost_per_jar: Optional[float] = None
     amount_paid: float = Field(0, ge=0)
     sale_date: Optional[str] = None  # "2025-01-10"
+    allow_duplicate: bool = False  # True once the user confirms a repeated sale is real

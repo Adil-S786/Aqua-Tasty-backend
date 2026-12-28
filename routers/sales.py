@@ -1,9 +1,9 @@
 # backend/routers/sales.py
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.orm import Session
-from sqlalchemy import case, func
+from sqlalchemy import case, func, select
 from typing import Optional, Tuple
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from dependencies import get_db
 from schemas import SaleCreate
@@ -117,6 +117,60 @@ def apply_payment_fifo(
     return final_advance, advance_message, settled_count
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def ist_date(value: datetime) -> date:
+    """IST date of a stored datetime. A naive one is UTC."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(IST).date()
+
+
+def reject_duplicate(
+    db: Session, customer_id: Optional[int], customer_name: str, total_jars: int, price: float, sale_date: Optional[str]
+):
+    """
+    Refuse (409) a sale already saved for this customer: same IST day, jars and price.
+
+    A slow save often gets sent twice. The lock makes a second copy wait until the first
+    is saved, so two sent at the same moment are caught too.
+    """
+    try:
+        day = ist_date(datetime.fromisoformat(sale_date)) if sale_date else datetime.now(IST).date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid sale date")
+
+    if customer_id:
+        owner, key = [Sale.customer_id == customer_id], f"sale:{customer_id}"
+    else:
+        name = customer_name.lower()
+        owner, key = [Sale.customer_id.is_(None), func.lower(func.trim(Sale.customer_name)) == name], f"sale:{name}"
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtext(key))))  # Released on commit
+
+    start = datetime.combine(day, time.min, IST).astimezone(timezone.utc)
+    same = (
+        db.query(Sale)
+        .filter(
+            *owner,
+            Sale.date >= start,
+            Sale.date < start + timedelta(days=1),
+            Sale.total_jars == total_jars,
+            func.abs(Sale.cost_per_jar - price) < 0.001,
+        )
+        .order_by(Sale.id.desc())
+        .first()
+    )
+    if same:
+        jars = f"{total_jars} jar{'s' if total_jars != 1 else ''}"
+        raise HTTPException(
+            status_code=409,
+            detail=f"{customer_name} already has this sale on {day.day} {day:%b %Y}: "
+            f"{jars}, ₹{same.total_cost:g}, ₹{same.amount_paid:g} paid.",
+        )
+
+
 def bring_back_archived(db: Session, customer: Optional[Customer], customer_name: str):
     """Buying again brings an archived customer back to the list. A due settled
     when they were archived stays settled, so forget it."""
@@ -188,6 +242,9 @@ def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
             customer_name = input_name
             if cost_per_jar is None:
                 raise HTTPException(status_code=400, detail="cost_per_jar required for walk-in sale")
+
+    if not payload.allow_duplicate:
+        reject_duplicate(db, customer_id, customer_name, payload.total_jars, cost_per_jar, payload.sale_date)
 
     bring_back_archived(db, customer, customer_name)
 
@@ -759,16 +816,6 @@ def delete_sale(
     recalc_jartracking(db, customer_id, customer_name)
     
     return response
-
-
-IST = timezone(timedelta(hours=5, minutes=30))
-
-
-def ist_date(value: datetime) -> date:
-    """IST date of a stored datetime. A naive one is UTC."""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(IST).date()
 
 
 def find_own_payment(sale: Sale, applied: float, db: Session) -> Optional[PaymentHistory]:
