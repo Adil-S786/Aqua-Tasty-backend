@@ -15,7 +15,7 @@ from routers.payments import create_backdated_payment
 from routers.sales import IST, create_sale
 from schemas import PageImage, PageSave, SaleCreate
 from services.linked_accounts import get_linked_group
-from services.page_reader import ask_gemini, best_match, page_date, written_key
+from services.page_reader import NotRead, ask_gemini, best_match, page_date, written_key
 from services.page_undo import changes, snapshot, undo_group
 from utils import normalize_name
 
@@ -48,8 +48,14 @@ def count_scan(db: Session):
         usage = ScanUsage(day=today, scans=0)
         db.add(usage)
     if usage.scans >= limit:
-        raise HTTPException(429, f"Today's limit of {limit} photos is reached. Try again tomorrow.")
+        raise HTTPException(429, f"This app's own limit of {limit} photos a day is reached. Try again after midnight.")
     usage.scans += 1
+    db.commit()
+    return today
+
+
+def uncount_scan(db: Session, day: str):
+    db.query(ScanUsage).filter(ScanUsage.day == day, ScanUsage.scans > 0).update({ScanUsage.scans: ScanUsage.scans - 1})
     db.commit()
 
 
@@ -87,15 +93,37 @@ def read_page(payload: PageImage, db: Session = Depends(get_db)):
     """Read a photo of a page. Saves nothing: the rows go back to be checked."""
     if not os.getenv("GEMINI_API_KEY"):
         raise HTTPException(503, "Photo reading is not set up yet: GEMINI_API_KEY is missing on the server.")
-    count_scan(db)
+    counted_on = count_scan(db)
     everyone = list_people(db)
     learned = {a.written: a for a in db.query(ScanAlias)}
     db.close()  # Don't hold a database connection while Google reads the photo
 
-    page = ask_gemini(payload.image, payload.mime_type)
+    try:
+        page = ask_gemini(payload.image, payload.mime_type)
+    except NotRead:
+        uncount_scan(db, counted_on)
+        raise
 
+    today = datetime.now(IST).date()
+    first_day = current_day = page_date(page["date"], today)
+    several_days = False
     rows = []
+    new_date = None
     for line in page["rows"][:100]:
+        # A date written part-way down starts a new day. One that can't be read is left empty to be chosen
+        if line.get("new_date"):
+            day = page_date(line["new_date"], today)
+            if not rows:
+                first_day = current_day = day or first_day  # Nothing above it, so it is the page date
+            elif day and day == first_day and not several_days:
+                # The date part-way down was also given as the page date, so the rows above it have none of their own
+                first_day, current_day, several_days = None, day, True
+                new_date = day.isoformat()
+            elif day is None or day != current_day:
+                new_date = day.isoformat() if day else ""
+                current_day = day
+                several_days = True
+
         written = str(line.get("name") or "").strip()[:200]
         jars, paid = line.get("jars"), line.get("paid")
         jars = jars if isinstance(jars, int) and 0 < jars <= 1000 else None
@@ -116,6 +144,7 @@ def read_page(payload: PageImage, db: Session = Depends(get_db)):
         if not person:
             person, sure = best_match(written, everyone)
         rows.append({
+            "new_date": new_date,
             "written": written,
             "customer_id": person["customer_id"] if person else None,
             "customer_name": person["name"] if person else "",
@@ -127,12 +156,13 @@ def read_page(payload: PageImage, db: Session = Depends(get_db)):
             # Amounts sit between lines, so each one is always checked by hand
             "check_paid": paid is not None or bool(line.get("paid_unsure")),
         })
+        new_date = None  # Kept until here, so an empty line under a date doesn't lose it
 
-    day = page_date(page["date"], datetime.now(IST).date())
     total = page["total_paid"]
     return {
-        "date": day.isoformat() if day else None,
-        "total_paid": total if isinstance(total, (int, float)) else None,
+        "date": first_day.isoformat() if first_day else None,
+        # With several days there is a total for each, so one figure would mislead
+        "total_paid": total if isinstance(total, (int, float)) and not several_days else None,
         "rows": rows,
         "people": everyone,
     }
@@ -216,16 +246,19 @@ def save_page(payload: PageSave, db: Session = Depends(one_transaction)):
         return {**describe(saved), "already_saved": True}  # Sent again after a slow save
 
     today = datetime.now(IST).date()
-    if payload.page_date > today:
+    days = sorted({row.sale_date or payload.page_date for row in payload.rows})
+    if days[-1] > today:
         raise HTTPException(400, "The page date is in the future.")
-    when = None
-    if payload.page_date < today:
-        when = datetime.combine(payload.page_date, time(12), IST).astimezone(timezone.utc).isoformat()
 
     problems, groups = [], {}
     for index, row in enumerate(payload.rows):
         def problem(message, duplicate=False):
             problems.append({"row": index, "message": message, "duplicate": duplicate})
+
+        day = row.sale_date or payload.page_date
+        when = None  # Now
+        if day < today:
+            when = datetime.combine(day, time(12), IST).astimezone(timezone.utc).isoformat()
 
         if not row.jars and not row.paid:
             problem("Enter jars or an amount paid.")
@@ -300,7 +333,7 @@ def save_page(payload: PageSave, db: Session = Depends(one_transaction)):
 
     page = ScanPage(
         key=payload.key,
-        page_date=payload.page_date.isoformat(),
+        page_date=",".join(day.isoformat() for day in days),
         sales=sum(1 for r in payload.rows if r.jars),
         jars=sum(r.jars for r in payload.rows),
         paid=sum(r.paid for r in payload.rows),

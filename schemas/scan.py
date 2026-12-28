@@ -11,6 +11,7 @@ class PageImage(BaseModel):
 
 
 class PageRow(BaseModel):
+    sale_date: Optional[date] = None  # When the page has more than one day; else the page date
     written: Optional[str] = Field(None, max_length=200)  # The name in the notebook, sent only once checked: it is remembered
     customer_id: Optional[int] = None
     customer_name: str = Field(..., min_length=1, max_length=200)

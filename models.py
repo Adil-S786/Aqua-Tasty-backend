@@ -117,7 +117,7 @@ class ScanPage(Base):
     __tablename__ = "scan_pages"
     id = Column(Integer, primary_key=True, index=True)
     key = Column(String, nullable=False, unique=True)  # From the app, so a page sent twice is saved once
-    page_date = Column(String, nullable=False)  # YYYY-MM-DD
+    page_date = Column(String, nullable=False)  # YYYY-MM-DD, or several with commas between
     sales = Column(Integer, nullable=False)
     jars = Column(Integer, nullable=False)
     paid = Column(Float, nullable=False)
