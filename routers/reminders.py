@@ -1,8 +1,9 @@
 # backend/routers/reminders.py
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from dependencies import get_db
 from schemas import ReminderCreate, ReminderUpdate, ReminderOut
@@ -20,6 +21,52 @@ def get_ist_now():
 def get_ist_today():
     """Get today's date in IST"""
     return get_ist_now().date()
+
+
+OPEN_STATUSES = ["pending", "scheduled"]
+
+
+def reminders_with_customer(db: Session):
+    """Reminders by next_date, each with its customer's name, activity status and last sale date."""
+    last_sale = (
+        db.query(Sale.customer_id, func.max(Sale.date).label("last_sale_date"))
+        .filter(Sale.customer_id.isnot(None))
+        .group_by(Sale.customer_id)
+        .subquery()
+    )
+    return (
+        db.query(Reminder, Customer.name, Customer.activity_status, last_sale.c.last_sale_date)
+        .outerjoin(Customer, Customer.id == Reminder.customer_id)
+        .outerjoin(last_sale, last_sale.c.customer_id == Reminder.customer_id)
+        .order_by(Reminder.next_date.asc())
+    )
+
+
+def open_reminder_items(db: Session, date_matches):
+    """Open reminders whose IST date passes date_matches."""
+    items = []
+    rows = reminders_with_customer(db).filter(Reminder.status.in_(OPEN_STATUSES)).all()
+    for r, name, activity_status, last_sale_date in rows:
+        next_date = r.next_date
+        if next_date.tzinfo is None:
+            next_date = next_date.replace(tzinfo=timezone.utc)
+        if not date_matches(next_date.astimezone(IST).date()):
+            continue
+        items.append({
+            "id": r.id,
+            "customer_id": r.customer_id,
+            "customer_name": name,
+            "custom_name": r.custom_name,
+            "reason": r.reason or "delivery",
+            "frequency": r.frequency if r.frequency is not None else 0,
+            "next_date": r.next_date.isoformat(),
+            "note": r.note or "",
+            "status": r.status,
+            "created_at": (r.created_at or get_ist_now()).isoformat(),
+            "last_sale_date": last_sale_date.isoformat() if last_sale_date else None,
+            "activity_status": activity_status,
+        })
+    return items
 
 
 @router.post("", response_model=ReminderOut)
@@ -64,37 +111,16 @@ def create_reminder(payload: ReminderCreate, db: Session = Depends(get_db)):
 
 
 @router.get("")
-def list_reminders(db: Session = Depends(get_db)):
-    reminders = (
-        db.query(Reminder)
-        .order_by(Reminder.next_date.asc())
-        .all()
-    )
+def list_reminders(since: Optional[datetime] = None, db: Session = Depends(get_db)):
+    """List reminders. With since, closed reminders dated before it are left out."""
+    query = reminders_with_customer(db)
+    if since:
+        query = query.filter(or_(Reminder.status.in_(OPEN_STATUSES), Reminder.next_date >= since))
 
     profiled = []
     customs = []
 
-    for r in reminders:
-        name = None
-        last_sale_date = None
-        activity_status = None
-        
-        if r.customer_id:
-            cust = db.query(Customer).filter(Customer.id == r.customer_id).first()
-            if cust:
-                name = cust.name
-                activity_status = cust.activity_status
-                
-                # Get last sale date
-                last_sale = (
-                    db.query(Sale)
-                    .filter(Sale.customer_id == r.customer_id)
-                    .order_by(Sale.date.desc())
-                    .first()
-                )
-                if last_sale:
-                    last_sale_date = last_sale.date.isoformat() if last_sale.date else None
-
+    for r, name, activity_status, last_sale_date in query.all():
         item = {
             "id": r.id,
             "customer_id": r.customer_id,
@@ -106,7 +132,7 @@ def list_reminders(db: Session = Depends(get_db)):
             "note": r.note,
             "status": r.status,
             "created_at": r.created_at,
-            "last_sale_date": last_sale_date,
+            "last_sale_date": last_sale_date.isoformat() if last_sale_date else None,
             "activity_status": activity_status,
         }
 
@@ -121,164 +147,15 @@ def list_reminders(db: Session = Depends(get_db)):
 @router.get("/due/today")
 def get_today_reminders(db: Session = Depends(get_db)):
     """Get reminders due today (for bell icon) - matches reminders page 'Today' filter"""
-    try:
-        # Get current date in IST
-        today_ist = get_ist_today()
-        
-        # Get ALL pending/scheduled reminders
-        reminders = (
-            db.query(Reminder)
-            .filter(Reminder.status.in_(["pending", "scheduled"]))
-            .order_by(Reminder.next_date.asc())
-            .all()
-        )
-        
-        if not reminders:
-            return []
-        
-        result = []
-        for r in reminders:
-            try:
-                # Check if reminder is for today (in IST)
-                if r.next_date:
-                    # Convert to IST
-                    if r.next_date.tzinfo is not None:
-                        reminder_date_ist = r.next_date.astimezone(IST).date()
-                    else:
-                        # If no timezone, assume UTC and convert to IST
-                        reminder_utc = r.next_date.replace(tzinfo=timezone.utc)
-                        reminder_date_ist = reminder_utc.astimezone(IST).date()
-                    
-                    if reminder_date_ist != today_ist:
-                        continue
-                else:
-                    continue
-                
-                customer_name = None
-                last_sale_date = None
-                activity_status = None
-                
-                if r.customer_id:
-                    customer = db.query(Customer).filter(Customer.id == r.customer_id).first()
-                    if customer:
-                        customer_name = customer.name
-                        activity_status = customer.activity_status
-                        
-                        # Get last sale date
-                        last_sale = (
-                            db.query(Sale)
-                            .filter(Sale.customer_id == r.customer_id)
-                            .order_by(Sale.date.desc())
-                            .first()
-                        )
-                        if last_sale:
-                            last_sale_date = last_sale.date.isoformat() if last_sale.date else None
-                
-                result.append({
-                    "id": r.id,
-                    "customer_id": r.customer_id,
-                    "customer_name": customer_name,
-                    "custom_name": r.custom_name,
-                    "reason": r.reason or "delivery",
-                    "frequency": r.frequency if r.frequency is not None else 0,
-                    "next_date": r.next_date.isoformat() if r.next_date else get_ist_now().isoformat(),
-                    "note": r.note or "",
-                    "status": r.status or "pending",
-                    "created_at": r.created_at.isoformat() if r.created_at else get_ist_now().isoformat(),
-                    "last_sale_date": last_sale_date,
-                    "activity_status": activity_status,
-                })
-            except Exception as e:
-                print(f"Error serializing reminder {r.id}: {str(e)}")
-                continue
-        
-        return result
-    except Exception as e:
-        print(f"Error in get_today_reminders: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return []
+    today = get_ist_today()
+    return open_reminder_items(db, lambda d: d == today)
 
 
 @router.get("/overdue")
-async def get_overdue_reminders(db: Session = Depends(get_db)):
+def get_overdue_reminders(db: Session = Depends(get_db)):
     """Get all overdue reminders (past due date and still pending/scheduled)"""
-    
-    try:
-        now_ist = get_ist_now()
-        today_ist = get_ist_today()
-        
-        # Get all pending/scheduled reminders
-        reminders = (
-            db.query(Reminder)
-            .filter(Reminder.status.in_(["pending", "scheduled"]))
-            .order_by(Reminder.next_date.asc())
-            .all()
-        )
-        
-        if not reminders:
-            return []
-        
-        # Filter for overdue (before today in IST)
-        overdue_reminders = []
-        for r in reminders:
-            if r.next_date:
-                if r.next_date.tzinfo is not None:
-                    reminder_date_ist = r.next_date.astimezone(IST).date()
-                else:
-                    reminder_utc = r.next_date.replace(tzinfo=timezone.utc)
-                    reminder_date_ist = reminder_utc.astimezone(IST).date()
-                
-                if reminder_date_ist < today_ist:
-                    overdue_reminders.append(r)
-        
-        if not overdue_reminders:
-            return []
-        
-        result = []
-        for r in overdue_reminders:
-            try:
-                customer_name = None
-                last_sale_date = None
-                activity_status = None
-                
-                if r.customer_id:
-                    customer = db.query(Customer).filter(Customer.id == r.customer_id).first()
-                    if customer:
-                        customer_name = customer.name
-                        activity_status = customer.activity_status
-                        
-                        # Get last sale date
-                        last_sale = (
-                            db.query(Sale)
-                            .filter(Sale.customer_id == r.customer_id)
-                            .order_by(Sale.date.desc())
-                            .first()
-                        )
-                        if last_sale:
-                            last_sale_date = last_sale.date.isoformat() if last_sale.date else None
-                
-                result.append({
-                    "id": r.id,
-                    "customer_id": r.customer_id,
-                    "customer_name": customer_name,
-                    "custom_name": r.custom_name,
-                    "reason": r.reason or "delivery",
-                    "frequency": r.frequency if r.frequency is not None else 0,
-                    "next_date": r.next_date.isoformat() if r.next_date else now.isoformat(),
-                    "note": r.note or "",
-                    "status": r.status or "pending",
-                    "created_at": r.created_at.isoformat() if r.created_at else now.isoformat(),
-                    "last_sale_date": last_sale_date,
-                    "activity_status": activity_status,
-                })
-            except Exception:
-                continue
-        
-        return result
-        
-    except Exception:
-        return []
+    today = get_ist_today()
+    return open_reminder_items(db, lambda d: d < today)
 
 
 @router.get("/{reminder_id}", response_model=ReminderOut)

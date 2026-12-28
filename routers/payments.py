@@ -20,8 +20,13 @@ def get_ist_now():
 
 
 @router.get("")
-def list_payments(customer_id: int = None, db: Session = Depends(get_db)):
-    """List all payments with joined customer name if available. Optionally filter by customer_id."""
+def list_payments(
+    customer_id: int = None,
+    start: Optional[datetime] = None,
+    end: Optional[datetime] = None,
+    db: Session = Depends(get_db)
+):
+    """List payments, newest first. start (inclusive) and end (exclusive) limit the dates."""
     query = (
         db.query(
             PaymentHistory.id,
@@ -37,6 +42,10 @@ def list_payments(customer_id: int = None, db: Session = Depends(get_db)):
     # Filter by customer_id if provided
     if customer_id:
         query = query.filter(PaymentHistory.customer_id == customer_id)
+    if start:
+        query = query.filter(PaymentHistory.date >= start)
+    if end:
+        query = query.filter(PaymentHistory.date < end)
     
     results = query.order_by(PaymentHistory.date.desc()).all()
 

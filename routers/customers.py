@@ -67,7 +67,15 @@ def list_customers(activity_status: str = None, db: Session = Depends(get_db)):
     
     Valid filters: inactive, onetime, occasional, was_regular, active, no_pattern
     """
-    query = db.query(Customer)
+    dues = (
+        db.query(Sale.customer_id, func.sum(Sale.due_amount).label("total_due"))
+        .group_by(Sale.customer_id)
+        .subquery()
+    )
+    query = (
+        db.query(Customer, func.coalesce(dues.c.total_due, 0.0))
+        .outerjoin(dues, dues.c.customer_id == Customer.id)
+    )
     
     if activity_status:
         query = query.filter(Customer.activity_status == activity_status)
@@ -76,14 +84,7 @@ def list_customers(activity_status: str = None, db: Session = Depends(get_db)):
     
     # Add individual total_due for each customer
     result = []
-    for customer in customers:
-        # Get total due for THIS customer only (not linked accounts)
-        total_due = (
-            db.query(func.coalesce(func.sum(Sale.due_amount), 0.0))
-            .filter(Sale.customer_id == customer.id)
-            .scalar()
-        )
-        
+    for customer, total_due in customers:
         # Convert customer to dict and add total_due
         customer_dict = {
             "id": customer.id,

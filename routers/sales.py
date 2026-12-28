@@ -1,9 +1,9 @@
 # backend/routers/sales.py
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import case, func
 from typing import Optional, Tuple
-from datetime import date
+from datetime import date, datetime
 
 from dependencies import get_db
 from schemas import SaleCreate
@@ -319,8 +319,13 @@ def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
 
 
 @router.get("")
-def list_sales(db: Session = Depends(get_db)):
-    results = (
+def list_sales(
+    start: Optional[datetime] = None,
+    end: Optional[datetime] = None,
+    db: Session = Depends(get_db)
+):
+    """List sales, newest first. start (inclusive) and end (exclusive) limit the dates."""
+    query = (
         db.query(
             Sale.id,
             Sale.customer_id,
@@ -335,9 +340,12 @@ def list_sales(db: Session = Depends(get_db)):
             Sale.date
         )
         .outerjoin(Customer, Sale.customer_id == Customer.id)
-        .order_by(Sale.date.desc())
-        .all()
     )
+    if start:
+        query = query.filter(Sale.date >= start)
+    if end:
+        query = query.filter(Sale.date < end)
+    results = query.order_by(Sale.date.desc()).all()
 
     sales_list = [
         {
@@ -357,6 +365,33 @@ def list_sales(db: Session = Depends(get_db)):
     ]
 
     return sales_list
+
+
+@router.get("/by-customer")
+def sales_by_customer(db: Session = Depends(get_db)):
+    """Due and last purchase for each profile and each walk-in name, without the sales themselves."""
+    walkin_name = case((Sale.customer_id.is_(None), Sale.customer_name))
+    last_buy = func.max(Sale.date)
+    rows = (
+        db.query(
+            Sale.customer_id,
+            walkin_name.label("customer_name"),
+            func.sum(Sale.due_amount).label("total_due"),
+            last_buy.label("last_buy_date"),
+        )
+        .group_by(Sale.customer_id, walkin_name)
+        .order_by(last_buy.desc())
+        .all()
+    )
+    return [
+        {
+            "customer_id": r.customer_id,
+            "customer_name": r.customer_name,
+            "total_due": float(r.total_due or 0),
+            "last_buy_date": r.last_buy_date,
+        }
+        for r in rows
+    ]
 
 
 @router.get("/profiled")

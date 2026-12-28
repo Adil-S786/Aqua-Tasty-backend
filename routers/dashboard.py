@@ -32,66 +32,36 @@ def get_dashboard_stats(
     db: Session = Depends(get_db)
 ):
     """Dashboard filtered stats. Accepts start_date and end_date (YYYY-MM-DD)"""
-    sdate = start_date
-    edate = end_date
+    def total(column):
+        return func.coalesce(func.sum(column), 0)
 
-    # SALES FILTERED
-    sale_q = db.query(Sale)
-    if sdate:
-        sale_q = sale_q.filter(func.date(Sale.date) >= sdate)
-    if edate:
-        sale_q = sale_q.filter(func.date(Sale.date) <= edate)
-    sales = sale_q.all()
+    def in_range(query, column):
+        if start_date:
+            query = query.filter(func.date(column) >= start_date)
+        if end_date:
+            query = query.filter(func.date(column) <= end_date)
+        return query
 
-    # PAYMENTS FILTERED
-    pay_q = db.query(PaymentHistory)
-    if sdate:
-        pay_q = pay_q.filter(func.date(PaymentHistory.date) >= sdate)
-    if edate:
-        pay_q = pay_q.filter(func.date(PaymentHistory.date) <= edate)
-    payments = pay_q.all()
+    # Totals are added up in the database, so no rows are loaded here
+    total_sale, due_amount, sale_received, total_orders, profiled_sales, total_jars, jar_due = in_range(
+        db.query(
+            total(Sale.total_cost),
+            total(Sale.due_amount),
+            total(Sale.amount_paid),
+            func.count(Sale.id),
+            func.count(Sale.customer_id),
+            total(Sale.total_jars),
+            total(Sale.our_jars),
+        ),
+        Sale.date,
+    ).one()
+    walkin_sales = total_orders - profiled_sales
 
-    # EXPENSE FILTERED
-    exp_q = db.query(Expense)
-    if sdate:
-        exp_q = exp_q.filter(func.date(Expense.date) >= sdate)
-    if edate:
-        exp_q = exp_q.filter(func.date(Expense.date) <= edate)
-    expenses = exp_q.all()
-
-    # CUSTOMERS FILTERED
-    cust_q = db.query(Customer)
-    if sdate:
-        cust_q = cust_q.filter(func.date(Customer.created_at) >= sdate)
-    if edate:
-        cust_q = cust_q.filter(func.date(Customer.created_at) <= edate)
-    new_customers = cust_q.count()
-
-    # METRICS
-    total_sale = sum(s.total_cost for s in sales)
-    due_amount = sum(s.due_amount for s in sales)
-
-    sale_received = float(sum((s.amount_paid or 0.0) for s in sales))
-    total_received = float(sum((p.amount_paid or 0.0) for p in payments))
+    total_received = in_range(db.query(total(PaymentHistory.amount_paid)), PaymentHistory.date).scalar()
     due_received = max(0.0, total_received - sale_received)
-
-    walkin_sales = len([s for s in sales if s.customer_id is None])
-    profiled_sales = len([s for s in sales if s.customer_id is not None])
-
-    total_orders = len(sales)
-
-    total_jars = sum(s.total_jars for s in sales)
-    jar_due = sum(s.our_jars for s in sales)
-
-    # Jar returned
-    jt_q = db.query(JarTracking)
-    if sdate:
-        jt_q = jt_q.filter(func.date(JarTracking.last_update) >= sdate)
-    if edate:
-        jt_q = jt_q.filter(func.date(JarTracking.last_update) <= edate)
-    jar_returned = sum(j.our_jars_returned for j in jt_q.all())
-
-    total_expense = sum(e.amount for e in expenses)
+    total_expense = in_range(db.query(total(Expense.amount)), Expense.date).scalar()
+    new_customers = in_range(db.query(func.count(Customer.id)), Customer.created_at).scalar()
+    jar_returned = in_range(db.query(total(JarTracking.our_jars_returned)), JarTracking.last_update).scalar()
 
     profit = total_received - total_expense
 
