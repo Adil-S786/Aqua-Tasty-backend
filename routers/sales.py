@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 from dependencies import get_db
 from schemas import SaleCreate
-from models import Customer, Sale, JarTracking, PaymentHistory, Reminder
+from models import ArchivedWalkin, Customer, Sale, JarTracking, PaymentHistory, Reminder, SettledDue
 from utils import normalize_name
 from services import recalc_jartracking
 from services.linked_accounts import get_linked_group
@@ -170,6 +170,22 @@ def create_sale(payload: SaleCreate, db: Session = Depends(get_db)):
             customer_name = input_name
             if cost_per_jar is None:
                 raise HTTPException(status_code=400, detail="cost_per_jar required for walk-in sale")
+
+    # Buying again brings an archived customer back to the list. A due settled
+    # when they were archived stays settled, so forget it.
+    if customer:
+        was_archived = customer.active is False
+        customer.active = True
+        old_sales = [Sale.customer_id == customer.id]
+    else:
+        was_archived = (
+            db.query(ArchivedWalkin).filter(ArchivedWalkin.name == customer_name.lower()).delete() > 0
+        )
+        old_sales = [Sale.customer_id.is_(None), func.lower(func.trim(Sale.customer_name)) == customer_name.lower()]
+    if was_archived:
+        db.query(SettledDue).filter(
+            SettledDue.sale_id.in_(db.query(Sale.id).filter(*old_sales))
+        ).delete(synchronize_session=False)
 
     our_jars = payload.total_jars - payload.customer_own_jars
     total_cost = payload.total_jars * cost_per_jar

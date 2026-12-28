@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 
 from dependencies import get_db
 from schemas import CustomerCreate, CustomerUpdate, ConvertWalkIn
-from models import Customer, Sale, JarTracking, Reminder, PaymentHistory
+from models import ArchivedWalkin, Customer, Sale, JarTracking, Reminder, PaymentHistory, SettledDue
 from routers.sales import apply_payment_fifo
 from services.linked_accounts import get_linked_group, ledger_gap
 from services.activity_service import update_customer_activity_status, update_all_customers_activity_status, mark_customer_inactive
@@ -25,7 +25,10 @@ def get_ist_now():
 def create_customer(payload: CustomerCreate, db: Session = Depends(get_db)):
     existing = db.query(Customer).filter(func.lower(Customer.name) == func.lower(payload.name)).first()
     if existing:
-        raise HTTPException(status_code=400, detail="Customer name already exists")
+        detail = "Customer name already exists"
+        if existing.active is False:
+            detail = f"{existing.name} is archived. Restore them from the archived list instead."
+        raise HTTPException(status_code=400, detail=detail)
 
     customer = Customer(
         name=payload.name.strip(),
@@ -96,6 +99,7 @@ def list_customers(activity_status: str = None, db: Session = Depends(get_db)):
             "activity_status": customer.activity_status,
             "advance_payment": customer.advance_payment,
             "parent_customer_id": customer.parent_customer_id,
+            "archived": customer.active is False,
             "total_due": float(total_due)  # Individual due, not combined
         }
         result.append(customer_dict)
@@ -126,6 +130,115 @@ def update_customer(customer_id: int, payload: CustomerUpdate, db: Session = Dep
     db.commit()
     db.refresh(customer)
     return {"message": "Customer updated successfully", "customer": customer}
+
+
+def settle_before_archive(db: Session, sale_filter, jar_filter, settle_due: float):
+    """Archived customers are hidden, so they may not owe jars or money.
+
+    settle_due is the due the user agreed to give up. It comes off the unpaid
+    sales' totals as well, so sales minus payments still equals the due.
+    """
+    jars = db.query(func.sum(JarTracking.current_due_jars)).filter(*jar_filter).scalar() or 0
+    if jars > 0:
+        raise HTTPException(status_code=400, detail=f"Cannot archive: {jars} jar(s) still to return.")
+
+    unpaid = db.query(Sale).filter(*sale_filter, Sale.due_amount > 0).all()
+    due = sum(s.due_amount for s in unpaid)
+    if abs(due - settle_due) >= 0.01:
+        raise HTTPException(status_code=400, detail=f"Cannot archive: ₹{due:.2f} is due. Refresh and try again.")
+
+    for sale in unpaid:
+        settled = db.get(SettledDue, sale.id)
+        if settled:
+            settled.amount += sale.due_amount
+        else:
+            db.add(SettledDue(sale_id=sale.id, amount=sale.due_amount))
+        sale.total_cost -= sale.due_amount
+        sale.due_amount = 0
+
+
+def reopen_settled_dues(db: Session, sale_filter) -> float:
+    """Undo settle_before_archive. Returns the due that came back."""
+    rows = db.query(Sale, SettledDue).join(SettledDue, SettledDue.sale_id == Sale.id).filter(*sale_filter).all()
+    for sale, settled in rows:
+        sale.total_cost += settled.amount
+        sale.due_amount += settled.amount
+        db.delete(settled)
+    return float(sum(settled.amount for _, settled in rows))
+
+
+def walkin_records(model, name_column, clean_name: str):
+    return [model.customer_id.is_(None), func.lower(func.trim(name_column)) == clean_name]
+
+
+def delete_open_reminders(db: Session, *owner):
+    db.query(Reminder).filter(
+        *owner, Reminder.status.in_(["pending", "scheduled", "rescheduled"])
+    ).delete(synchronize_session=False)
+
+
+@router.get("/archived-walkins")
+def list_archived_walkins(db: Session = Depends(get_db)):
+    """Names (lower case) of archived walk-ins. Archived profiles are flagged in GET /customers."""
+    return [name for (name,) in db.query(ArchivedWalkin.name)]
+
+
+# The walk-in routes must stay above their /{customer_id} versions, or those capture "walkin"
+@router.post("/walkin/archive")
+def archive_walkin(name: str, settle_due: float = 0, db: Session = Depends(get_db)):
+    """Hide a walk-in from the customer list. Their sales and payments are kept."""
+    clean_name = name.strip().lower()
+    sales = walkin_records(Sale, Sale.customer_name, clean_name)
+    jars = walkin_records(JarTracking, JarTracking.customer_name, clean_name)
+    if not (db.query(Sale.id).filter(*sales).first() or db.query(JarTracking.id).filter(*jars).first()):
+        raise HTTPException(status_code=404, detail="Walk-in not found")
+    settle_before_archive(db, sales, jars, settle_due)
+
+    delete_open_reminders(db, *walkin_records(Reminder, Reminder.custom_name, clean_name))
+    db.merge(ArchivedWalkin(name=clean_name))
+    db.commit()
+    return {"message": "Walk-in archived"}
+
+
+@router.post("/walkin/restore")
+def restore_walkin(name: str, db: Session = Depends(get_db)):
+    """Put a walk-in back on the customer list, with any due that was settled."""
+    clean_name = name.strip().lower()
+    db.query(ArchivedWalkin).filter(ArchivedWalkin.name == clean_name).delete()
+    due = reopen_settled_dues(db, walkin_records(Sale, Sale.customer_name, clean_name))
+    db.commit()
+    return {"message": "Walk-in restored", "reopened_due": due}
+
+
+@router.post("/{customer_id}/archive")
+def archive_customer(customer_id: int, settle_due: float = 0, db: Session = Depends(get_db)):
+    """Hide a customer from the customer list. Their sales and payments are kept."""
+    customer = db.query(Customer).filter(Customer.id == customer_id).first()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    _, group_ids = get_linked_group(db, customer)
+    if len(group_ids) > 1:
+        raise HTTPException(status_code=400, detail="This account is linked. Unlink it before archiving.")
+    settle_before_archive(
+        db, [Sale.customer_id == customer_id], [JarTracking.customer_id == customer_id], settle_due
+    )
+
+    delete_open_reminders(db, Reminder.customer_id == customer_id)
+    customer.active = False
+    db.commit()
+    return {"message": "Customer archived"}
+
+
+@router.post("/{customer_id}/restore")
+def restore_customer(customer_id: int, db: Session = Depends(get_db)):
+    """Put a customer back on the customer list, with any due that was settled."""
+    customer = db.query(Customer).filter(Customer.id == customer_id).first()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    customer.active = True
+    due = reopen_settled_dues(db, [Sale.customer_id == customer_id])
+    db.commit()
+    return {"message": "Customer restored", "reopened_due": due}
 
 
 # Must stay above DELETE /{customer_id}, or that route captures "walkin"
@@ -169,6 +282,7 @@ def delete_walkin(name: str, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=404, detail="Walk-in not found")
 
+    db.query(ArchivedWalkin).filter(ArchivedWalkin.name == clean_name).delete()
     db.commit()
     return {"message": "Walk-in deleted successfully", "deleted": deleted}
 
@@ -220,6 +334,8 @@ def convert_walkin(payload: ConvertWalkIn, db: Session = Depends(get_db)):
     new_name = (payload.name or "").strip()
     if not new_name:
         raise HTTPException(status_code=400, detail="name (new profile) required")
+
+    db.query(ArchivedWalkin).filter(ArchivedWalkin.name == walkin_name.lower()).delete()
 
     existing_profile = db.query(Customer).filter(func.lower(Customer.name) == func.lower(new_name)).first()
     if existing_profile:
