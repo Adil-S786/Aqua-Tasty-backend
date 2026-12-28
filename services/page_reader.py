@@ -81,11 +81,12 @@ SCHEMA = {
 
 
 def call_model(key: str, model: str, seconds: int, image: str, mime_type: str) -> dict:
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
     body = {
         "model": model,
         "store": False,
         "input": [
-            {"type": "text", "text": PROMPT},
+            {"type": "text", "text": f"{PROMPT}\n\nToday is {today}. The page is from today or earlier, usually this year."},
             {"type": "image", "data": image, "mime_type": mime_type},
         ],
         "generation_config": {"thinking_level": "medium"},
@@ -184,12 +185,15 @@ def ask_gemini(image: str, mime_type: str) -> dict:
 
 
 def page_date(value, today: date):
-    """The date on the page, or None when it is missing, impossible or in the future."""
+    """The date on the page, or None when it is missing, impossible, in the future or over a year old.
+
+    The year is the part most often misread ("26" as "23"), so an old one is left to be chosen.
+    """
     try:
         day = date.fromisoformat(value)
     except (TypeError, ValueError):
         return None
-    return day if day <= today else None
+    return day if today - timedelta(days=365) < day <= today else None
 
 
 def written_key(name: str) -> str:
