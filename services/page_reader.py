@@ -12,6 +12,10 @@ from fastapi import HTTPException
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
+# Free models, best first, with seconds to wait for each. Google's free tier is often busy or
+# slow, so the next one is tried. Together they stay under the host's 100-second limit.
+MODELS = [("gemini-helium", 45), ("gemini-3.8-flash", 30), ("gemini-3.5-flash-lite", 20)]
+
 PROMPT = """This is a photo of one handwritten page from the daily sales notebook of a drinking-water plant in India.
 Copy the page into the JSON fields. Never guess: when something is hard to read, give your best reading and mark it unsure.
 
@@ -57,14 +61,9 @@ SCHEMA = {
 }
 
 
-def ask_gemini(image: str, mime_type: str) -> dict:
-    """Send the photo (base64) and return the page as written. Nothing is kept by us, and store=False asks Google not to either."""
-    key = os.getenv("GEMINI_API_KEY")
-    if not key:
-        raise HTTPException(503, "Photo reading is not set up yet: GEMINI_API_KEY is missing on the server.")
-
+def call_model(key: str, model: str, seconds: int, image: str, mime_type: str) -> dict:
     body = {
-        "model": os.getenv("GEMINI_MODEL", "gemini-helium"),
+        "model": model,
         "store": False,
         "input": [
             {"type": "text", "text": PROMPT},
@@ -78,18 +77,35 @@ def ask_gemini(image: str, mime_type: str) -> dict:
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "x-goog-api-key": key, "Api-Revision": "2026-05-20"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=90) as response:
-            reply = json.load(response)
-    except urllib.error.HTTPError as error:
-        print("Gemini error", error.code, error.read()[:500])
-        if error.code == 429:
+    with urllib.request.urlopen(request, timeout=seconds) as response:
+        return json.load(response)
+
+
+def ask_gemini(image: str, mime_type: str) -> dict:
+    """Send the photo (base64) and return the page as written. Nothing is kept by us, and store=False asks Google not to either."""
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise HTTPException(503, "Photo reading is not set up yet: GEMINI_API_KEY is missing on the server.")
+
+    chosen = os.getenv("GEMINI_MODEL")
+    models = ([(chosen, 45)] if chosen else []) + [m for m in MODELS if m[0] != chosen]
+    reply = busy = None
+    for model, seconds in models[:3]:
+        try:
+            reply = call_model(key, model, seconds, image, mime_type)
+            break
+        except urllib.error.HTTPError as error:
+            print("Gemini error", model, error.code, error.read()[:500], flush=True)
+            if error.code != 429 and error.code < 500:
+                raise HTTPException(502, "Google refused the request. Check the Gemini key and model on the server.")
+            busy = error.code
+        except (OSError, ValueError) as error:  # Too slow, or the connection failed
+            print("Gemini error", model, type(error).__name__, flush=True)
+            busy = busy or 503
+    if reply is None:
+        if busy == 429:
             raise HTTPException(429, "Google's free limit is used up for now. Try again later.")
-        if error.code >= 500:
-            raise HTTPException(502, "Google's photo reader is busy. Try again in a minute.")
-        raise HTTPException(502, "Google refused the request. Check the Gemini key and model on the server.")
-    except (OSError, ValueError):
-        raise HTTPException(502, "Could not reach Google's photo reader. Try again.")
+        raise HTTPException(502, "Google's photo reader is busy. Try again in a few minutes.")
 
     text = "".join(
         part.get("text", "")
