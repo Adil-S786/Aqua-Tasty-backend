@@ -11,6 +11,7 @@ from routers import (
     payments_router,
     reminders_router,
     dashboard_router,
+    scan_router,
 )
 
 # Create database tables
@@ -42,6 +43,7 @@ app.include_router(jars_router)
 app.include_router(payments_router)
 app.include_router(reminders_router)
 app.include_router(dashboard_router)
+app.include_router(scan_router)
 
 
 @app.get("/")

@@ -4,6 +4,7 @@ from .sale import SaleCreate
 from .expense import ExpenseCreate
 from .jar import JarReturn
 from .reminder import ReminderCreate, ReminderUpdate, ReminderOut
+from .scan import PageImage, PageRow, PageSave
 
 __all__ = [
     "CustomerCreate",
@@ -15,4 +16,7 @@ __all__ = [
     "ReminderCreate",
     "ReminderUpdate",
     "ReminderOut",
+    "PageImage",
+    "PageRow",
+    "PageSave",
 ]

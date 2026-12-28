@@ -6,6 +6,7 @@ from .jars import router as jars_router
 from .payments import router as payments_router
 from .reminders import router as reminders_router
 from .dashboard import router as dashboard_router
+from .scan import router as scan_router
 
 __all__ = [
     "customers_router",
@@ -15,4 +16,5 @@ __all__ = [
     "payments_router",
     "reminders_router",
     "dashboard_router",
+    "scan_router",
 ]

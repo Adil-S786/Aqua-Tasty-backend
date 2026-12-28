@@ -110,3 +110,32 @@ class Reminder(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     customer = relationship("Customer")
+
+
+class ScanPage(Base):
+    """A notebook page saved from a photo, with what it changed so it can be undone. The photo is not kept."""
+    __tablename__ = "scan_pages"
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String, nullable=False, unique=True)  # From the app, so a page sent twice is saved once
+    page_date = Column(String, nullable=False)  # YYYY-MM-DD
+    sales = Column(Integer, nullable=False)
+    jars = Column(Integer, nullable=False)
+    paid = Column(Float, nullable=False)
+    undo = Column(String, nullable=False)  # JSON, see services/page_undo.py
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    undone_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class ScanAlias(Base):
+    """A name as written in the notebook, and who it was saved for last time."""
+    __tablename__ = "scan_aliases"
+    written = Column(String, primary_key=True)
+    customer_id = Column(Integer, nullable=True)  # No foreign key: customers can be deleted
+    customer_name = Column(String, nullable=False)
+
+
+class ScanUsage(Base):
+    """Photos sent to be read on each IST day."""
+    __tablename__ = "scan_usage"
+    day = Column(String, primary_key=True)
+    scans = Column(Integer, nullable=False, default=0)
